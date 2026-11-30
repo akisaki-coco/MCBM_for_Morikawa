@@ -16,6 +16,7 @@ from mcbm.scripts.train_cbm import (
 
 
 SUMMARY_FIELDNAMES = ["concept_id", "concept_name", "llm_sae_agreement", "n_samples"]
+CONFUSION_FIELDNAMES = ["tp", "fp", "fn", "tn"]
 
 MAPPING_FIELDNAMES = [
     "new_concept_id",
@@ -166,14 +167,20 @@ def load_summary_csv(path, required=False):
         return None
     rows = {}
     with path.open(newline="") as f:
-        for row in csv.DictReader(f):
+        reader = csv.DictReader(f)
+        present_conf_cols = [col for col in CONFUSION_FIELDNAMES if col in (reader.fieldnames or [])]
+        for row in reader:
             concept_id = int(row["concept_id"])
-            rows[concept_id] = {
+            entry = {
                 "concept_id": concept_id,
                 "concept_name": row["concept_name"].strip(),
                 "llm_sae_agreement": float(row["llm_sae_agreement"]),
                 "n_samples": int(row["n_samples"]),
             }
+            for col in present_conf_cols:
+                raw_val = (row.get(col) or "").strip()
+                entry[col] = int(raw_val) if raw_val != "" else ""
+            rows[concept_id] = entry
     return rows
 
 
@@ -350,11 +357,17 @@ def print_diagnostic_table(records):
 def write_csv_atomic(path, fieldnames, rows):
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     with tmp_path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, restval="")
         writer.writeheader()
         for row in rows:
             writer.writerow(row)
     tmp_path.replace(path)
+
+
+def summary_fieldnames_for_rows(rows):
+    if any(col in row for row in rows for col in CONFUSION_FIELDNAMES):
+        return SUMMARY_FIELDNAMES + CONFUSION_FIELDNAMES
+    return SUMMARY_FIELDNAMES
 
 
 def write_text_atomic(path, text):
@@ -410,9 +423,17 @@ def save_outputs(
     torch.save(new_test, out_test_pt)
 
     if train_summary is not None:
-        write_csv_atomic(output_dir / "annotation_summary_train.csv", SUMMARY_FIELDNAMES, new_train_summary)
+        write_csv_atomic(
+            output_dir / "annotation_summary_train.csv",
+            summary_fieldnames_for_rows(new_train_summary),
+            new_train_summary,
+        )
     if test_summary is not None:
-        write_csv_atomic(output_dir / "annotation_summary_test.csv", SUMMARY_FIELDNAMES, new_test_summary)
+        write_csv_atomic(
+            output_dir / "annotation_summary_test.csv",
+            summary_fieldnames_for_rows(new_test_summary),
+            new_test_summary,
+        )
 
     mapping_rows = [
         {

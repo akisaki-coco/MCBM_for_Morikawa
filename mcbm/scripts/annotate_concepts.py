@@ -32,6 +32,7 @@ from mcbm.scripts.name_concepts import (
 
 
 IMAGES_PER_BATCH = 25
+DEFAULT_INDIVIDUAL_REFERENCE_IMAGES = 5
 ACTIVE_PER_BATCH = 12
 SIMILAR_PER_BATCH = 6
 RANDOM_PER_BATCH = 6
@@ -61,9 +62,57 @@ def parse_args():
     parser.add_argument("--llm-model", default="gpt-4.1", help="LLM model name for annotation.")
     parser.add_argument("--reasoning-effort", choices=["none", "minimal", "low", "medium", "high", "xhigh"])
     parser.add_argument("--thinking-level", choices=["minimal", "low", "medium", "high"])
-    parser.add_argument("--save-images", action="store_true", help="Save reference and annotation grids.")
+    parser.add_argument("--save-images", action="store_true", help="Save reference and annotation images.")
+    parser.add_argument(
+        "--single-image",
+        action="store_true",
+        help="Annotate target images one per LLM request instead of 5x5 grids.",
+    )
+    parser.add_argument(
+        "--reference-mode",
+        choices=["grid", "individual", "none"],
+        default="grid",
+        help="How to pass reference images to the LLM: 5x5 grid, individual images, or none.",
+    )
+    parser.add_argument(
+        "--num-reference-images",
+        type=int,
+        default=None,
+        help=f"Number of reference images when --reference-mode is individual (default: {DEFAULT_INDIVIDUAL_REFERENCE_IMAGES}).",
+    )
     parser.add_argument("--units", help="Comma-separated merged concept ids to annotate, e.g. 1,2,3.")
     return parser.parse_args()
+
+
+def resolve_annotation_options(args):
+    """Resolve and validate single-image and reference-mode options."""
+    single_image = bool(getattr(args, "single_image", False))
+    reference_mode = getattr(args, "reference_mode", "grid")
+    num_reference_images = getattr(args, "num_reference_images", None)
+
+    if reference_mode not in {"grid", "individual", "none"}:
+        raise ValueError(f"Unsupported reference mode: {reference_mode}")
+
+    if reference_mode == "grid":
+        if num_reference_images is not None and int(num_reference_images) != IMAGES_PER_BATCH:
+            raise ValueError(
+                f"--num-reference-images must be {IMAGES_PER_BATCH} (or omitted) when --reference-mode is 'grid'."
+            )
+        effective_num_ref = IMAGES_PER_BATCH
+    elif reference_mode == "individual":
+        effective_num_ref = (
+            DEFAULT_INDIVIDUAL_REFERENCE_IMAGES
+            if num_reference_images is None
+            else int(num_reference_images)
+        )
+        if effective_num_ref < 1:
+            raise ValueError("--num-reference-images must be at least 1.")
+    else:
+        if num_reference_images is not None:
+            raise ValueError("--num-reference-images cannot be used when --reference-mode is 'none'.")
+        effective_num_ref = 0
+
+    return single_image, reference_mode, effective_num_ref
 
 
 def parse_units(value):
@@ -135,16 +184,24 @@ def make_grid(images, columns=5):
     return grid
 
 
+def load_single_image(dataset_name, image_names, image_splits, index, image_transform):
+    image = load_image(
+        dataset_name,
+        image_splits[int(index)],
+        image_names[int(index)],
+    )
+    return image_transform(image)
+
+
+def load_images(dataset_name, image_names, image_splits, indices, image_transform):
+    return [
+        load_single_image(dataset_name, image_names, image_splits, index, image_transform)
+        for index in indices
+    ]
+
+
 def load_grid(dataset_name, image_names, image_splits, indices, image_transform):
-    images = []
-    for index in indices:
-        image = load_image(
-            dataset_name,
-            image_splits[int(index)],
-            image_names[int(index)],
-        )
-        image = image_transform(image)
-        images.append(image)
+    images = load_images(dataset_name, image_names, image_splits, indices, image_transform)
     return make_grid(images)
 
 
@@ -165,6 +222,25 @@ def parse_predictions_json(text):
     if any(value not in (0, 1) for value in predictions):
         raise InvalidLLMOutput(f"Labels must contain only 0 and 1, got: {text}")
     return predictions
+
+
+def parse_single_prediction_json(text):
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise InvalidLLMOutput(f"Could not parse structured annotation output: {text}") from exc
+    if not isinstance(parsed, dict) or "label" not in parsed:
+        raise InvalidLLMOutput(f"Structured output must contain a label field: {text}")
+    value = parsed["label"]
+    if isinstance(value, (bool, float)):
+        raise InvalidLLMOutput(f"Label must be integer 0 or 1, got: {text}")
+    try:
+        prediction = int(value)
+    except (TypeError, ValueError) as exc:
+        raise InvalidLLMOutput(f"Label must be integer 0 or 1, got: {text}") from exc
+    if prediction not in (0, 1):
+        raise InvalidLLMOutput(f"Label must be 0 or 1, got: {text}")
+    return prediction
 
 
 ANNOTATION_SCHEMA = {
@@ -196,20 +272,171 @@ GEMINI_ANNOTATION_SCHEMA = {
 }
 
 
-def call_annotator_with_retry(args, config, concept_name, reference_grid, task_grid):
+SINGLE_ANNOTATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "label": {"type": "integer", "enum": [0, 1]},
+    },
+    "required": ["label"],
+    "additionalProperties": False,
+}
+
+
+GEMINI_SINGLE_ANNOTATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "label": {"type": "integer"},
+    },
+    "required": ["label"],
+}
+
+
+def build_annotation_prompt_items(
+    concept_name,
+    reference_mode,
+    reference_images,
+    task_image,
+    single_image=False,
+):
+    if single_image:
+        task_instruction = (
+            "Now, here is 1 new image to label.\n"
+            f"Predict '1' if the concept '{concept_name}' is present in this image, or '0' if absent.\n"
+            "Return a JSON object with one key, label, whose value is 1 or 0."
+        )
+    else:
+        task_instruction = (
+            f"Now, here are {IMAGES_PER_BATCH} new images in a 5x5 grid. Read left to right, top to bottom.\n"
+            f"For each image, predict '1' if the concept '{concept_name}' is present, or '0' if absent.\n"
+            f"Return a JSON object with one key, labels, containing the {IMAGES_PER_BATCH} labels in order."
+        )
+
+    if reference_mode == "grid":
+        if len(reference_images) != 1:
+            raise ValueError(f"Expected 1 reference grid image, got {len(reference_images)}.")
+        return [
+            (
+                "text",
+                (
+                    "We're studying neurons in a neural network. Each neuron looks for a particular concept in an image.\n"
+                    f"Below are {IMAGES_PER_BATCH} reference images (not to label) that strongly contain the concept '{concept_name}'.\n"
+                    "Carefully review these reference examples before starting the main task."
+                ),
+            ),
+            ("image", reference_images[0]),
+            ("text", task_instruction),
+            ("image", task_image),
+        ]
+
+    if reference_mode == "individual":
+        if len(reference_images) < 1:
+            raise ValueError("Expected at least 1 reference image when reference_mode is 'individual'.")
+        n_ref = len(reference_images)
+        items = [
+            (
+                "text",
+                (
+                    "We're studying neurons in a neural network. Each neuron looks for a particular concept in an image.\n"
+                    f"Below are {n_ref} reference {'image' if n_ref == 1 else 'images'} (not to label) that strongly contain the concept '{concept_name}'.\n"
+                    f"Carefully review {'this reference example' if n_ref == 1 else 'these reference examples'} before starting the main task."
+                ),
+            )
+        ]
+        for ref_index, ref_image in enumerate(reference_images, start=1):
+            items.append(("text", f"Reference image {ref_index}"))
+            items.append(("image", ref_image))
+        items.append(("text", task_instruction))
+        items.append(("image", task_image))
+        return items
+
+    if reference_mode == "none":
+        if len(reference_images) != 0:
+            raise ValueError(f"Expected 0 reference images when reference_mode is 'none', got {len(reference_images)}.")
+        if single_image:
+            prompt_text = (
+                "We're studying neurons in a neural network. Each neuron looks for a particular concept in an image.\n"
+                "Here is 1 image to label.\n"
+                f"Predict '1' if the concept '{concept_name}' is present in this image, or '0' if absent.\n"
+                "Return a JSON object with one key, label, whose value is 1 or 0."
+            )
+        else:
+            prompt_text = (
+                "We're studying neurons in a neural network. Each neuron looks for a particular concept in an image.\n"
+                f"Here are {IMAGES_PER_BATCH} images in a 5x5 grid. Read left to right, top to bottom.\n"
+                f"For each image, predict '1' if the concept '{concept_name}' is present, or '0' if absent.\n"
+                f"Return a JSON object with one key, labels, containing the {IMAGES_PER_BATCH} labels in order."
+            )
+        return [
+            ("text", prompt_text),
+            ("image", task_image),
+        ]
+
+    raise ValueError(f"Unsupported reference mode: {reference_mode}")
+
+
+def call_annotator_with_retry(
+    args,
+    config,
+    concept_name,
+    reference_mode,
+    reference_images,
+    task_image,
+    single_image=False,
+):
     try:
-        return call_annotator(args, config, concept_name, reference_grid, task_grid)
+        return call_annotator(
+            args,
+            config,
+            concept_name,
+            reference_mode,
+            reference_images,
+            task_image,
+            single_image=single_image,
+        )
     except InvalidLLMOutput as first_error:
         print(f"Invalid LLM output; retrying once. Error: {first_error}")
         try:
-            return call_annotator(args, config, concept_name, reference_grid, task_grid)
+            return call_annotator(
+                args,
+                config,
+                concept_name,
+                reference_mode,
+                reference_images,
+                task_image,
+                single_image=single_image,
+            )
         except InvalidLLMOutput as second_error:
             raise InvalidLLMOutput(f"LLM output was invalid twice. Last error: {second_error}") from second_error
 
 
-def call_openai_annotator(args, config, concept_name, reference_grid, task_grid):
+def call_openai_annotator(
+    args,
+    config,
+    concept_name,
+    reference_mode,
+    reference_images,
+    task_image,
+    single_image=False,
+):
     client = OpenAI(api_key=resolve_api_key("openai"))
     image_detail = openai_image_detail(args.llm_model)
+    prompt_items = build_annotation_prompt_items(
+        concept_name,
+        reference_mode,
+        reference_images,
+        task_image,
+        single_image=single_image,
+    )
+    user_content = [
+        (
+            {"type": "input_text", "text": value}
+            if item_type == "text"
+            else {"type": "input_image", "image_url": image_to_data_url(value), "detail": image_detail}
+        )
+        for item_type, value in prompt_items
+    ]
+    schema = SINGLE_ANNOTATION_SCHEMA if single_image else ANNOTATION_SCHEMA
+    parser = parse_single_prediction_json if single_image else parse_predictions_json
     request = {
         "model": args.llm_model,
         "text": {
@@ -217,7 +444,7 @@ def call_openai_annotator(args, config, concept_name, reference_grid, task_grid)
                 "type": "json_schema",
                 "name": "concept_annotation_output",
                 "strict": True,
-                "schema": ANNOTATION_SCHEMA,
+                "schema": schema,
             }
         },
         "input": [
@@ -227,26 +454,7 @@ def call_openai_annotator(args, config, concept_name, reference_grid, task_grid)
             },
             {
                 "role": "user",
-                "content": [
-                    {
-                        "type": "input_text",
-                        "text": (
-                            "We're studying neurons in a neural network. Each neuron looks for a particular concept in an image.\n"
-                            f"Below are 25 reference images (not to label) that strongly contain the concept '{concept_name}'.\n"
-                            "Carefully review these reference examples before starting the main task."
-                        ),
-                    },
-                    {"type": "input_image", "image_url": image_to_data_url(reference_grid), "detail": image_detail},
-                    {
-                        "type": "input_text",
-                        "text": (
-                            f"Now, here are {IMAGES_PER_BATCH} new images in a 5x5 grid. Read left to right, top to bottom.\n"
-                            f"For each image, predict '1' if the concept '{concept_name}' is present, or '0' if absent.\n"
-                            "Return a JSON object with one key, labels, containing the 25 labels in order."
-                        ),
-                    },
-                    {"type": "input_image", "image_url": image_to_data_url(task_grid), "detail": image_detail},
-                ],
+                "content": user_content,
             },
         ],
     }
@@ -256,28 +464,35 @@ def call_openai_annotator(args, config, concept_name, reference_grid, task_grid)
         request["temperature"] = 0
 
     response = client.responses.create(**request)
-    return parse_predictions_json(response.output_text)
+    return parser(response.output_text)
 
 
-def call_gemini_annotator(args, config, concept_name, reference_grid, task_grid):
+def call_gemini_annotator(
+    args,
+    config,
+    concept_name,
+    reference_mode,
+    reference_images,
+    task_image,
+    single_image=False,
+):
+    prompt_items = build_annotation_prompt_items(
+        concept_name,
+        reference_mode,
+        reference_images,
+        task_image,
+        single_image=single_image,
+    )
     parts = [
-        types.Part.from_text(
-            text=(
-                "We're studying neurons in a neural network. Each neuron looks for a particular concept in an image.\n"
-                f"Below are 25 reference images (not to label) that strongly contain the concept '{concept_name}'.\n"
-                "Carefully review these reference examples before starting the main task."
-            )
-        ),
-        types.Part.from_bytes(data=image_to_jpeg_bytes(reference_grid), mime_type="image/jpeg"),
-        types.Part.from_text(
-            text=(
-                f"Now, here are {IMAGES_PER_BATCH} new images in a 5x5 grid. Read left to right, top to bottom.\n"
-                f"For each image, predict '1' if the concept '{concept_name}' is present, or '0' if absent.\n"
-                "Return a JSON object with one key, labels, containing the 25 labels in order."
-            )
-        ),
-        types.Part.from_bytes(data=image_to_jpeg_bytes(task_grid), mime_type="image/jpeg"),
+        (
+            types.Part.from_text(text=value)
+            if item_type == "text"
+            else types.Part.from_bytes(data=image_to_jpeg_bytes(value), mime_type="image/jpeg")
+        )
+        for item_type, value in prompt_items
     ]
+    schema = GEMINI_SINGLE_ANNOTATION_SCHEMA if single_image else GEMINI_ANNOTATION_SCHEMA
+    parser = parse_single_prediction_json if single_image else parse_predictions_json
 
     client = genai.Client(api_key=resolve_api_key("gemini"))
     for attempt in range(2):
@@ -294,7 +509,7 @@ def call_gemini_annotator(args, config, concept_name, reference_grid, task_grid)
                         else None
                     ),
                     response_mime_type="application/json",
-                    response_schema=GEMINI_ANNOTATION_SCHEMA,
+                    response_schema=schema,
                 ),
             )
             time.sleep(GEMINI_REQUEST_DELAY_SECONDS)
@@ -308,9 +523,36 @@ def call_gemini_annotator(args, config, concept_name, reference_grid, task_grid)
                 f"{GEMINI_TRANSIENT_ERROR_DELAY_SECONDS} seconds and retrying once."
             )
             time.sleep(GEMINI_TRANSIENT_ERROR_DELAY_SECONDS)
-    return parse_predictions_json(response.text)
+    return parser(response.text)
 
-def call_ollama_annotator(args, config, concept_name, reference_grid, task_grid):
+
+def call_ollama_annotator(
+    args,
+    config,
+    concept_name,
+    reference_mode,
+    reference_images,
+    task_image,
+    single_image=False,
+):
+    prompt_items = build_annotation_prompt_items(
+        concept_name,
+        reference_mode,
+        reference_images,
+        task_image,
+        single_image=single_image,
+    )
+    user_content = [
+        (
+            {"type": "text", "text": value}
+            if item_type == "text"
+            else {"type": "image_url", "image_url": {"url": image_to_data_url(value)}}
+        )
+        for item_type, value in prompt_items
+    ]
+    schema = SINGLE_ANNOTATION_SCHEMA if single_image else ANNOTATION_SCHEMA
+    parser = parse_single_prediction_json if single_image else parse_predictions_json
+
     client = OpenAI(
         base_url="http://localhost:11434/v1",
         api_key="ollama",  # ダミー用キー
@@ -320,29 +562,7 @@ def call_ollama_annotator(args, config, concept_name, reference_grid, task_grid)
         model=args.llm_model,
         messages=[
             {"role": "system", "content": get_system_prompt(config)},
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            "We're studying neurons in a neural network. Each neuron looks for a particular concept in an image.\n"
-                            f"Below are 25 reference images (not to label) that strongly contain the concept '{concept_name}'.\n"
-                            "Carefully review these reference examples before starting the main task."
-                        ),
-                    },
-                    {"type": "image_url", "image_url": {"url": image_to_data_url(reference_grid)}},
-                    {
-                        "type": "text",
-                        "text": (
-                            f"Now, here are {IMAGES_PER_BATCH} new images in a 5x5 grid. Read left to right, top to bottom.\n"
-                            f"For each image, predict '1' if the concept '{concept_name}' is present, or '0' if absent.\n"
-                            "Return a JSON object with one key, labels, containing the 25 labels in order."
-                        ),
-                    },
-                    {"type": "image_url", "image_url": {"url": image_to_data_url(task_grid)}},
-                ],
-            },
+            {"role": "user", "content": user_content},
         ],
         temperature=0,
         max_tokens=10000,
@@ -351,21 +571,53 @@ def call_ollama_annotator(args, config, concept_name, reference_grid, task_grid)
             "json_schema": {
                 "name": "concept_annotation_output",
                 "strict": True,
-                "schema": ANNOTATION_SCHEMA,
+                "schema": schema,
             },
         },
         reasoning_effort="none",
     )
-    return parse_predictions_json(response.choices[0].message.content)
+    return parser(response.choices[0].message.content)
 
 
-def call_annotator(args, config, concept_name, reference_grid, task_grid):
+def call_annotator(
+    args,
+    config,
+    concept_name,
+    reference_mode,
+    reference_images,
+    task_image,
+    single_image=False,
+):
     if args.llm_provider == "openai":
-        return call_openai_annotator(args, config, concept_name, reference_grid, task_grid)
+        return call_openai_annotator(
+            args,
+            config,
+            concept_name,
+            reference_mode,
+            reference_images,
+            task_image,
+            single_image=single_image,
+        )
     if args.llm_provider == "gemini":
-        return call_gemini_annotator(args, config, concept_name, reference_grid, task_grid)
+        return call_gemini_annotator(
+            args,
+            config,
+            concept_name,
+            reference_mode,
+            reference_images,
+            task_image,
+            single_image=single_image,
+        )
     if args.llm_provider == "ollama":
-        return call_ollama_annotator(args, config, concept_name, reference_grid, task_grid)
+        return call_ollama_annotator(
+            args,
+            config,
+            concept_name,
+            reference_mode,
+            reference_images,
+            task_image,
+            single_image=single_image,
+        )
     raise ValueError(f"Unsupported LLM provider: {args.llm_provider}")
 
 
@@ -617,14 +869,19 @@ def select_test_annotation_indices(activations, features, labels, annotation_bud
     return active_indices, similar_indices, random_indices
 
 
-def select_reference_indices(activations):
+def select_reference_indices(activations, n_images=IMAGES_PER_BATCH):
+    if n_images < 0:
+        raise ValueError(f"n_images must be non-negative, got {n_images}.")
+    if n_images == 0:
+        return torch.empty(0, dtype=torch.long)
+
     active_indices = torch.where(activations > 0)[0]
-    if active_indices.numel() < IMAGES_PER_BATCH:
+    if active_indices.numel() < n_images:
         return None
 
     sorted_positions = torch.argsort(activations[active_indices], descending=True)
     active_indices = active_indices[sorted_positions]
-    return active_indices[:IMAGES_PER_BATCH].clone()
+    return active_indices[:n_images].clone()
 
 
 def build_batches(active_indices, similar_indices, random_indices, seed):
@@ -750,6 +1007,18 @@ def build_test_batch(active_indices, similar_indices, random_indices, seed):
     return batches
 
 
+SUMMARY_FIELDNAMES = [
+    "concept_id",
+    "concept_name",
+    "llm_sae_agreement",
+    "n_samples",
+    "tp",
+    "fp",
+    "fn",
+    "tn",
+]
+
+
 def read_existing_summary(path):
     if not path.exists():
         return {}
@@ -763,7 +1032,9 @@ def save_summary(path, rows):
     with tmp_path.open("w", newline="") as f:
         writer = csv.DictWriter(
             f,
-            fieldnames=["concept_id", "concept_name", "llm_sae_agreement", "n_samples"],
+            fieldnames=SUMMARY_FIELDNAMES,
+            restval="",
+            extrasaction="ignore",
         )
         writer.writeheader()
         for row in sorted(rows.values(), key=lambda item: int(item["concept_id"])):
@@ -772,6 +1043,7 @@ def save_summary(path, rows):
 
 
 def save_run_info(path, config, args, activation_dir, sae_dir, checkpoint):
+    single_image, reference_mode, num_reference_images = resolve_annotation_options(args)
     run_info = {
         "dataset": config["dataset"],
         "config": args.config,
@@ -782,6 +1054,9 @@ def save_run_info(path, config, args, activation_dir, sae_dir, checkpoint):
         "llm_provider": args.llm_provider,
         "llm_model": args.llm_model,
         "save_images": bool(args.save_images),
+        "single_image": single_image,
+        "reference_mode": reference_mode,
+        "num_reference_images": num_reference_images,
         "annotation_train_samples": config["annotation_train_samples"],
         "annotation_test_samples": config["annotation_test_samples"],
     }
@@ -795,8 +1070,18 @@ def save_run_info(path, config, args, activation_dir, sae_dir, checkpoint):
 
 
 def make_annotation_run_name(config, args):
+    single_image, reference_mode, num_reference_images = resolve_annotation_options(args)
     model_name = f"{args.llm_provider}_{args.llm_model}".replace(".", "_").replace("-", "_").replace(":", "_")
+    tags = []
+    if single_image:
+        tags.append("single")
+    if reference_mode == "individual":
+        tags.append(f"ref_individual{num_reference_images}")
+    elif reference_mode == "none":
+        tags.append("ref_none")
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if tags:
+        return f"annotations_{config['dataset']}_{model_name}_{'_'.join(tags)}_{timestamp}"
     return f"annotations_{config['dataset']}_{model_name}_{timestamp}"
 
 
@@ -806,21 +1091,42 @@ def prepare_run_dir(config, args):
     return Path("outputs") / "annotations" / config["dataset"] / make_annotation_run_name(config, args)
 
 
-def save_grid_if_requested(args, output_dir, split, concept_id, batch_index, reference_grid, task_grid):
+def save_images_if_requested(
+    args,
+    output_dir,
+    split,
+    concept_id,
+    item_index,
+    reference_mode,
+    reference_images,
+    task_image,
+    single_image=False,
+):
     if not args.save_images:
         return
-    grid_dir = output_dir / "images" / split / f"concept_{int(concept_id):06d}"
-    grid_dir.mkdir(parents=True, exist_ok=True)
-    if batch_index == 0:
-        reference_grid.save(grid_dir / "reference_grid.jpg")
-    task_grid.save(grid_dir / f"batch_{batch_index:03d}.jpg")
+    image_dir = output_dir / "images" / split / f"concept_{int(concept_id):06d}"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    if item_index == 0:
+        if reference_mode == "grid":
+            reference_images[0].save(image_dir / "reference_grid.jpg")
+        elif reference_mode == "individual":
+            for ref_index, ref_image in enumerate(reference_images, start=1):
+                ref_image.save(image_dir / f"reference_{ref_index:02d}.jpg")
+    if single_image:
+        task_image.save(image_dir / f"image_{item_index:04d}.jpg")
+    else:
+        task_image.save(image_dir / f"batch_{item_index:03d}.jpg")
 
 
 def annotate_concepts(config, args, activation_dir, sae_dir, concepts_path, device):
+    single_image, reference_mode, num_reference_images = resolve_annotation_options(args)
     run_dir = prepare_run_dir(config, args)
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    reference_features, reference_image_names, reference_image_splits = load_reference_activations(activation_dir)
+    if reference_mode != "none":
+        reference_features, reference_image_names, reference_image_splits = load_reference_activations(activation_dir)
+    else:
+        reference_features, reference_image_names, reference_image_splits = None, None, None
     autoencoder, checkpoint = load_autoencoder(sae_dir, device)
     kept_indices = load_kept_indices(sae_dir)
     batch_size = int(checkpoint["sae_config"]["batch_size"])
@@ -871,17 +1177,20 @@ def annotate_concepts(config, args, activation_dir, sae_dir, concepts_path, devi
                 batch_size,
                 device,
             )
-            reference_activations = concept_activation(
-                autoencoder,
-                reference_features,
-                unit_ids,
-                batch_size,
-                device,
-            )
-            reference_indices = select_reference_indices(reference_activations)
-            if reference_indices is None:
-                print(f"Skipping concept {concept_id}: not enough train reference images.")
-                continue
+            if reference_mode != "none":
+                reference_activations = concept_activation(
+                    autoencoder,
+                    reference_features,
+                    unit_ids,
+                    batch_size,
+                    device,
+                )
+                reference_indices = select_reference_indices(reference_activations, n_images=num_reference_images)
+                if reference_indices is None:
+                    print(f"Skipping concept {concept_id}: not enough train reference images.")
+                    continue
+            else:
+                reference_indices = None
 
             use_small_test_batch = split == "test" and torch.where(activations > 0)[0].numel() < IMAGES_PER_BATCH
             if use_small_test_batch:
@@ -914,13 +1223,26 @@ def annotate_concepts(config, args, activation_dir, sae_dir, concepts_path, devi
                 active_indices, similar_indices, random_indices = selected
             else:
                 _, active_indices, similar_indices, random_indices = selected
-            reference_grid = load_grid(
-                config["dataset"],
-                reference_image_names,
-                reference_image_splits,
-                reference_indices.tolist(),
-                image_transform,
-            )
+            if reference_mode == "none":
+                reference_images = []
+            elif reference_mode == "grid":
+                reference_images = [
+                    load_grid(
+                        config["dataset"],
+                        reference_image_names,
+                        reference_image_splits,
+                        reference_indices.tolist(),
+                        image_transform,
+                    )
+                ]
+            else:
+                reference_images = load_images(
+                    config["dataset"],
+                    reference_image_names,
+                    reference_image_splits,
+                    reference_indices.tolist(),
+                    image_transform,
+                )
             if use_small_test_batch:
                 batches = build_test_batch(
                     active_indices,
@@ -939,20 +1261,70 @@ def annotate_concepts(config, args, activation_dir, sae_dir, concepts_path, devi
             all_images = []
             llm_labels = []
             expected_labels = []
-            for batch_index, (batch_indices, batch_labels) in enumerate(batches):
-                task_grid = load_grid(config["dataset"], image_names, image_splits, batch_indices, image_transform)
-                save_grid_if_requested(args, run_dir, split, concept_id, batch_index, reference_grid, task_grid)
-                predictions = call_annotator_with_retry(
-                    args,
-                    config,
-                    concept["concept_name"],
-                    reference_grid,
-                    task_grid,
-                )
-                all_images.extend([image_names[index] for index in batch_indices])
-                llm_labels.extend(predictions)
-                expected_labels.extend(batch_labels)
-                print(f"Concept {concept_id}, {split} batch {batch_index + 1}/{len(batches)} annotated.")
+            if single_image:
+                flat_indices = [index for batch_indices, _ in batches for index in batch_indices]
+                flat_labels = [label for _, batch_labels in batches for label in batch_labels]
+                total_images = len(flat_indices)
+                for image_index, (sample_index, expected_label) in enumerate(zip(flat_indices, flat_labels)):
+                    task_image = load_single_image(
+                        config["dataset"],
+                        image_names,
+                        image_splits,
+                        sample_index,
+                        image_transform,
+                    )
+                    save_images_if_requested(
+                        args,
+                        run_dir,
+                        split,
+                        concept_id,
+                        image_index,
+                        reference_mode,
+                        reference_images,
+                        task_image,
+                        single_image=True,
+                    )
+                    prediction = call_annotator_with_retry(
+                        args,
+                        config,
+                        concept["concept_name"],
+                        reference_mode,
+                        reference_images,
+                        task_image,
+                        single_image=True,
+                    )
+                    all_images.append(image_names[sample_index])
+                    llm_labels.append(prediction)
+                    expected_labels.append(expected_label)
+                    if (image_index + 1) % IMAGES_PER_BATCH == 0 or (image_index + 1) == total_images:
+                        print(f"Concept {concept_id}, {split} image {image_index + 1}/{total_images} annotated.")
+            else:
+                for batch_index, (batch_indices, batch_labels) in enumerate(batches):
+                    task_grid = load_grid(config["dataset"], image_names, image_splits, batch_indices, image_transform)
+                    save_images_if_requested(
+                        args,
+                        run_dir,
+                        split,
+                        concept_id,
+                        batch_index,
+                        reference_mode,
+                        reference_images,
+                        task_grid,
+                        single_image=False,
+                    )
+                    predictions = call_annotator_with_retry(
+                        args,
+                        config,
+                        concept["concept_name"],
+                        reference_mode,
+                        reference_images,
+                        task_grid,
+                        single_image=False,
+                    )
+                    all_images.extend([image_names[index] for index in batch_indices])
+                    llm_labels.extend(predictions)
+                    expected_labels.extend(batch_labels)
+                    print(f"Concept {concept_id}, {split} batch {batch_index + 1}/{len(batches)} annotated.")
 
             matches = sum(
                 int(expected_label == llm_label)
@@ -972,6 +1344,10 @@ def annotate_concepts(config, args, activation_dir, sae_dir, concepts_path, devi
                 "concept_name": concept["concept_name"],
                 "llm_sae_agreement": agreement,
                 "n_samples": len(expected_labels),
+                "tp": tp,
+                "fp": fp,
+                "fn": fn,
+                "tn": tn,
             }
             details[concept_id] = {
                 "images": all_images,
@@ -997,6 +1373,7 @@ def annotate_concepts(config, args, activation_dir, sae_dir, concepts_path, devi
 def main():
     args = parse_args()
     validate_llm_options(args)
+    resolve_annotation_options(args)
     config = json.loads(Path(args.config).read_text())
     concept_run_info = load_run_info(args.concept_dir)
     activation_dir = require_run_info_path(concept_run_info, "activation_dir", args.concept_dir)
