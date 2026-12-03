@@ -57,6 +57,14 @@ def parse_args():
         action="store_true",
         help="Disable dataset domain context in the LLM system prompt.",
     )
+    parser.add_argument(
+        "--visual-only",
+        action="store_true",
+        help=(
+            "Describe only directly observable visual attributes (color, shape, texture, glare, etc.), "
+            "omitting dataset domain context, class-name hints, and medical/anatomical terminology."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -344,6 +352,7 @@ def save_names(path, names):
 
 def save_run_info(path, config, args, checkpoint, activation_dir):
     use_domain_context = use_domain_context_from_args(args)
+    visual_only = is_visual_only_from_args(args)
     run_info = {
         "dataset": config["dataset"],
         "config": args.config,
@@ -353,10 +362,16 @@ def save_run_info(path, config, args, checkpoint, activation_dir):
         "llm_provider": args.llm_provider,
         "llm_model": args.llm_model,
         "save_images": bool(args.save_images),
-        "use_domain_context": use_domain_context,
-        "system_prompt": get_system_prompt(config, use_domain_context=use_domain_context),
+        "use_domain_context": False if visual_only else use_domain_context,
+        "visual_only": visual_only,
+        "include_classes_found": not visual_only,
+        "system_prompt": get_system_prompt(
+            config,
+            use_domain_context=use_domain_context,
+            visual_only=visual_only,
+        ),
         "prompt_before_images": build_prompt_before_images(),
-        "prompt_after_images": build_prompt_after_images("{classes_found}"),
+        "prompt_after_images": build_prompt_after_images("{classes_found}", visual_only=visual_only),
     }
     if args.llm_provider == "openai":
         run_info["reasoning_effort"] = args.reasoning_effort
@@ -487,11 +502,30 @@ def resolve_api_key(provider="openai"):
     return api_key
 
 
+VISUAL_ONLY_SYSTEM_PROMPT = (
+    "You are an objective computer vision analyst. "
+    "Describe visual patterns strictly in terms of directly observable appearance "
+    "(color, brightness, contrast, shape, edge, texture, pattern, gloss or glare, blur, and spatial layout). "
+    "Never infer or use medical, clinical, diagnostic, pathological, anatomical, organ, body-part, or biological-substance terms."
+)
+
+
 def use_domain_context_from_args(args):
     return not bool(getattr(args, "no_domain_context", False))
 
 
-def get_system_prompt(config, use_domain_context=True):
+def is_visual_only_from_args(args):
+    return bool(getattr(args, "visual_only", False))
+
+
+def validate_prompt_options(args):
+    if is_visual_only_from_args(args) and bool(getattr(args, "no_domain_context", False)):
+        raise ValueError("--visual-only cannot be combined with --no-domain-context.")
+
+
+def get_system_prompt(config, use_domain_context=True, visual_only=False):
+    if visual_only:
+        return VISUAL_ONLY_SYSTEM_PROMPT
     if not use_domain_context:
         return None
     return f"You are an expert in {get_dataset_domain(config['dataset'])}."
@@ -507,7 +541,19 @@ def build_prompt_before_images():
     )
 
 
-def build_prompt_after_images(classes_found):
+def build_prompt_after_images(classes_found, visual_only=False):
+    if visual_only:
+        return (
+            "Now that you've analyzed the images, provide just a concept name, phrased as concisely as possible while keeping necessary distinguishing details.\n"
+            "Name only the directly observable visual attribute or combination of attributes that clearly appears to cause the activation "
+            "(such as color, hue, brightness, contrast, shape, contour, texture, repeating pattern, gloss/reflection, sharpness/blur, or spatial arrangement), "
+            "rather than describing the full images or including weak or incidental correlations. Avoid vague names like 'distinctive pattern'.\n"
+            "Do NOT use any medical, clinical, diagnostic, pathological, anatomical, organ, body-part, or biological-substance terms "
+            "(such as lesion, mucosa, organ names, or diseases), and do NOT guess what biological object or tissue is shown.\n"
+            "Return a JSON object with one key, concept_name.\n"
+            "The darkening is only a visualization aid, so do not treat its shape as part of the concept or darkened content as evidence for activation.\n"
+            "Use the bright regions in high-activation images to identify the visual feature, and use the zero-activation images to test whether that same visual feature is selective.\n"
+        )
     return (
         "Now that you've analyzed the images, provide just a concept name, phrased as concisely as possible while keeping necessary distinguishing details.\n"
         "Name the visual attribute or combination of attributes that clearly appears to cause the activation, rather than describing the full images or including weak or incidental correlations. Avoid vague names like 'distinctive pattern'.\n"
@@ -553,14 +599,19 @@ GEMINI_CONCEPT_NAME_SCHEMA = {
 
 
 def call_openai_namer(args, config, examples, classes_found):
+    visual_only = is_visual_only_from_args(args)
     image_detail = openai_image_detail(args.llm_model)
     content = [{"type": "input_text", "text": build_prompt_before_images()}]
     for index, example in enumerate(examples, start=1):
         content.append({"type": "input_text", "text": f"Image {index}, Activation: {example['activation']:.2f}"})
         content.append({"type": "input_image", "image_url": image_to_data_url(example["image"]), "detail": image_detail})
-    content.append({"type": "input_text", "text": build_prompt_after_images(classes_found)})
+    content.append({"type": "input_text", "text": build_prompt_after_images(classes_found, visual_only=visual_only)})
 
-    system_prompt = get_system_prompt(config, use_domain_context=use_domain_context_from_args(args))
+    system_prompt = get_system_prompt(
+        config,
+        use_domain_context=use_domain_context_from_args(args),
+        visual_only=visual_only,
+    )
     input_messages = []
     if system_prompt is not None:
         input_messages.append({"role": "system", "content": [{"type": "input_text", "text": system_prompt}]})
@@ -589,13 +640,18 @@ def call_openai_namer(args, config, examples, classes_found):
 
 
 def call_gemini_namer(args, config, examples, classes_found):
+    visual_only = is_visual_only_from_args(args)
     parts = [types.Part.from_text(text=build_prompt_before_images())]
     for index, example in enumerate(examples, start=1):
         parts.append(types.Part.from_text(text=f"Image {index}, Activation: {example['activation']:.2f}"))
         parts.append(types.Part.from_bytes(data=image_to_jpeg_bytes(example["image"]), mime_type="image/jpeg"))
-    parts.append(types.Part.from_text(text=build_prompt_after_images(classes_found)))
+    parts.append(types.Part.from_text(text=build_prompt_after_images(classes_found, visual_only=visual_only)))
 
-    system_prompt = get_system_prompt(config, use_domain_context=use_domain_context_from_args(args))
+    system_prompt = get_system_prompt(
+        config,
+        use_domain_context=use_domain_context_from_args(args),
+        visual_only=visual_only,
+    )
     client = genai.Client(api_key=resolve_api_key("gemini"))
     response = client.models.generate_content(
         model=args.llm_model,
@@ -620,6 +676,7 @@ def call_gemini_namer(args, config, examples, classes_found):
 # exampleはニューロンが強く反応した画像としなかった画像のリスト
 # classes_foundは反応した画像のクラス名のリスト，クラス名が名前にならないようにするため
 def call_ollama_namer(args, config, examples, classes_found):
+    visual_only = is_visual_only_from_args(args)
     # プロンプトの作成
     # 型はテキストで，テキストの中身はbuild_prompt_before_images()に書いてある
     content = [{"type": "text", "text": build_prompt_before_images()}]
@@ -639,14 +696,18 @@ def call_ollama_namer(args, config, examples, classes_found):
 
     # 最後に，概念名をつけてねというプロンプトを渡す
     # ここでclasses_foundを渡すことで，クラス名が概念名にならないようにする
-    content.append({"type": "text", "text": build_prompt_after_images(classes_found)})
+    content.append({"type": "text", "text": build_prompt_after_images(classes_found, visual_only=visual_only)})
 
     client = OpenAI(
         base_url = "http://localhost:11434/v1",  # ollamaのローカルサーバーのURL
         api_key = "ollama"  # ollamaのAPIキー（ダミー） 
     )
 
-    system_prompt = get_system_prompt(config, use_domain_context=use_domain_context_from_args(args))
+    system_prompt = get_system_prompt(
+        config,
+        use_domain_context=use_domain_context_from_args(args),
+        visual_only=visual_only,
+    )
     messages = []
     if system_prompt is not None:
         # role:systemはシステムの指示，ルールや役割を指定する
@@ -747,9 +808,14 @@ def call_namer_with_retry(args, config, examples, classes_found):
 def make_concept_run_name(config, args):
     # replaceで"."や"-"や":"を"_"に置き換えることで、ファイル名として使えるようにする
     model_name = f"{args.llm_provider}_{args.llm_model}".replace(".", "_").replace("-", "_").replace(":", "_")
-    nodomain_tag = "_nodomain" if not use_domain_context_from_args(args) else ""
+    if is_visual_only_from_args(args):
+        mode_tag = "_visual_only"
+    elif not use_domain_context_from_args(args):
+        mode_tag = "_nodomain"
+    else:
+        mode_tag = ""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return f"concepts_{config['dataset']}_{model_name}{nodomain_tag}_{timestamp}"
+    return f"concepts_{config['dataset']}_{model_name}{mode_tag}_{timestamp}"
 
 
 def prepare_output_dir(config, args):
@@ -759,6 +825,8 @@ def prepare_output_dir(config, args):
 
 
 def name_concepts(config, args, activation_dir, device):
+    validate_prompt_options(args)
+    visual_only = is_visual_only_from_args(args)
     output_dir = prepare_output_dir(config, args)
     output_dir.mkdir(parents=True, exist_ok=True)
     names_path = output_dir / "concept_names.csv"
@@ -801,7 +869,7 @@ def name_concepts(config, args, activation_dir, device):
     target_model.eval()
     model_fmaps = get_feature_map_module(target_model, config["feature_layer"]).to(device).eval()
     llm_image_transform = get_llm_image_transform(config["backbone"])
-    class_names = get_class_names(config["dataset"])
+    class_names = None if visual_only else get_class_names(config["dataset"])
 
     names = read_existing_names(names_path)
     for target_position, concept_id in enumerate(target_unit_ids):
@@ -839,7 +907,11 @@ def name_concepts(config, args, activation_dir, device):
         if args.save_images:
             save_unit_images(output_dir, concept_id, examples)
 
-        classes_found = sorted({class_names[int(labels[int(index)].item())] for index in top_indices[target_position].tolist()})
+        classes_found = (
+            []
+            if visual_only
+            else sorted({class_names[int(labels[int(index)].item())] for index in top_indices[target_position].tolist()})
+        )
         names[concept_id] = call_namer_with_retry(args, config, examples, classes_found)
         save_names(names_path, names)
         print(f"Named unit {concept_id}: {names[concept_id]}")
@@ -850,6 +922,7 @@ def name_concepts(config, args, activation_dir, device):
 def main():
     args = parse_args()
     validate_llm_options(args)
+    validate_prompt_options(args)
     config = json.loads(Path(args.config).read_text())
     sae_run_info = load_run_info(args.sae_dir)
     activation_dir = require_run_info_path(sae_run_info, "activation_dir", args.sae_dir)
