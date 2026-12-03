@@ -27,6 +27,7 @@ from mcbm.scripts.name_concepts import (
     load_image,
     openai_image_detail,
     resolve_api_key,
+    use_domain_context_from_args,
     validate_llm_options,
 )
 
@@ -81,6 +82,11 @@ def parse_args():
         help=f"Number of reference images when --reference-mode is individual (default: {DEFAULT_INDIVIDUAL_REFERENCE_IMAGES}).",
     )
     parser.add_argument("--units", help="Comma-separated merged concept ids to annotate, e.g. 1,2,3.")
+    parser.add_argument(
+        "--no-domain-context",
+        action="store_true",
+        help="Disable dataset domain context in the LLM system prompt.",
+    )
     return parser.parse_args()
 
 
@@ -437,6 +443,12 @@ def call_openai_annotator(
     ]
     schema = SINGLE_ANNOTATION_SCHEMA if single_image else ANNOTATION_SCHEMA
     parser = parse_single_prediction_json if single_image else parse_predictions_json
+    system_prompt = get_system_prompt(config, use_domain_context=use_domain_context_from_args(args))
+    input_messages = []
+    if system_prompt is not None:
+        input_messages.append({"role": "system", "content": [{"type": "input_text", "text": system_prompt}]})
+    input_messages.append({"role": "user", "content": user_content})
+
     request = {
         "model": args.llm_model,
         "text": {
@@ -447,16 +459,7 @@ def call_openai_annotator(
                 "schema": schema,
             }
         },
-        "input": [
-            {
-                "role": "system",
-                "content": [{"type": "input_text", "text": get_system_prompt(config)}],
-            },
-            {
-                "role": "user",
-                "content": user_content,
-            },
-        ],
+        "input": input_messages,
     }
     if args.reasoning_effort is not None:
         request["reasoning"] = {"effort": args.reasoning_effort}
@@ -494,6 +497,7 @@ def call_gemini_annotator(
     schema = GEMINI_SINGLE_ANNOTATION_SCHEMA if single_image else GEMINI_ANNOTATION_SCHEMA
     parser = parse_single_prediction_json if single_image else parse_predictions_json
 
+    system_prompt = get_system_prompt(config, use_domain_context=use_domain_context_from_args(args))
     client = genai.Client(api_key=resolve_api_key("gemini"))
     for attempt in range(2):
         try:
@@ -501,7 +505,7 @@ def call_gemini_annotator(
                 model=args.llm_model,
                 contents=parts,
                 config=types.GenerateContentConfig(
-                    system_instruction=get_system_prompt(config),
+                    system_instruction=system_prompt,
                     temperature=0,
                     thinking_config=(
                         types.ThinkingConfig(thinking_level=args.thinking_level)
@@ -553,6 +557,12 @@ def call_ollama_annotator(
     schema = SINGLE_ANNOTATION_SCHEMA if single_image else ANNOTATION_SCHEMA
     parser = parse_single_prediction_json if single_image else parse_predictions_json
 
+    system_prompt = get_system_prompt(config, use_domain_context=use_domain_context_from_args(args))
+    messages = []
+    if system_prompt is not None:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_content})
+
     client = OpenAI(
         base_url="http://localhost:11434/v1",
         api_key="ollama",  # ダミー用キー
@@ -560,10 +570,7 @@ def call_ollama_annotator(
 
     response = client.chat.completions.create(
         model=args.llm_model,
-        messages=[
-            {"role": "system", "content": get_system_prompt(config)},
-            {"role": "user", "content": user_content},
-        ],
+        messages=messages,
         temperature=0,
         max_tokens=10000,
         response_format={
@@ -1044,6 +1051,7 @@ def save_summary(path, rows):
 
 def save_run_info(path, config, args, activation_dir, sae_dir, checkpoint):
     single_image, reference_mode, num_reference_images = resolve_annotation_options(args)
+    use_domain_context = use_domain_context_from_args(args)
     run_info = {
         "dataset": config["dataset"],
         "config": args.config,
@@ -1057,6 +1065,8 @@ def save_run_info(path, config, args, activation_dir, sae_dir, checkpoint):
         "single_image": single_image,
         "reference_mode": reference_mode,
         "num_reference_images": num_reference_images,
+        "use_domain_context": use_domain_context,
+        "system_prompt": get_system_prompt(config, use_domain_context=use_domain_context),
         "annotation_train_samples": config["annotation_train_samples"],
         "annotation_test_samples": config["annotation_test_samples"],
     }
@@ -1079,6 +1089,8 @@ def make_annotation_run_name(config, args):
         tags.append(f"ref_individual{num_reference_images}")
     elif reference_mode == "none":
         tags.append("ref_none")
+    if not use_domain_context_from_args(args):
+        tags.append("nodomain")
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     if tags:
         return f"annotations_{config['dataset']}_{model_name}_{'_'.join(tags)}_{timestamp}"

@@ -52,6 +52,11 @@ def parse_args():
     parser.add_argument("--reasoning-effort", choices=["none", "minimal", "low", "medium", "high", "xhigh"])
     parser.add_argument("--thinking-level", choices=["minimal", "low", "medium", "high"])
     parser.add_argument("--units", help="Comma-separated post-pruning unit ids to name, e.g. 1,2,3.")
+    parser.add_argument(
+        "--no-domain-context",
+        action="store_true",
+        help="Disable dataset domain context in the LLM system prompt.",
+    )
     return parser.parse_args()
 
 
@@ -338,6 +343,7 @@ def save_names(path, names):
 
 
 def save_run_info(path, config, args, checkpoint, activation_dir):
+    use_domain_context = use_domain_context_from_args(args)
     run_info = {
         "dataset": config["dataset"],
         "config": args.config,
@@ -347,7 +353,8 @@ def save_run_info(path, config, args, checkpoint, activation_dir):
         "llm_provider": args.llm_provider,
         "llm_model": args.llm_model,
         "save_images": bool(args.save_images),
-        "system_prompt": get_system_prompt(config),
+        "use_domain_context": use_domain_context,
+        "system_prompt": get_system_prompt(config, use_domain_context=use_domain_context),
         "prompt_before_images": build_prompt_before_images(),
         "prompt_after_images": build_prompt_after_images("{classes_found}"),
     }
@@ -480,7 +487,13 @@ def resolve_api_key(provider="openai"):
     return api_key
 
 
-def get_system_prompt(config):
+def use_domain_context_from_args(args):
+    return not bool(getattr(args, "no_domain_context", False))
+
+
+def get_system_prompt(config, use_domain_context=True):
+    if not use_domain_context:
+        return None
     return f"You are an expert in {get_dataset_domain(config['dataset'])}."
 
 
@@ -547,6 +560,12 @@ def call_openai_namer(args, config, examples, classes_found):
         content.append({"type": "input_image", "image_url": image_to_data_url(example["image"]), "detail": image_detail})
     content.append({"type": "input_text", "text": build_prompt_after_images(classes_found)})
 
+    system_prompt = get_system_prompt(config, use_domain_context=use_domain_context_from_args(args))
+    input_messages = []
+    if system_prompt is not None:
+        input_messages.append({"role": "system", "content": [{"type": "input_text", "text": system_prompt}]})
+    input_messages.append({"role": "user", "content": content})
+
     client = OpenAI(api_key=resolve_api_key("openai"))
     request = {
         "model": args.llm_model,
@@ -558,16 +577,7 @@ def call_openai_namer(args, config, examples, classes_found):
                 "schema": CONCEPT_NAME_SCHEMA,
             }
         },
-        "input": [
-            {
-                "role": "system",
-                "content": [{"type": "input_text", "text": get_system_prompt(config)}],
-            },
-            {
-                "role": "user",
-                "content": content,
-            }
-        ],
+        "input": input_messages,
     }
     if args.reasoning_effort is not None:
         request["reasoning"] = {"effort": args.reasoning_effort}
@@ -585,12 +595,13 @@ def call_gemini_namer(args, config, examples, classes_found):
         parts.append(types.Part.from_bytes(data=image_to_jpeg_bytes(example["image"]), mime_type="image/jpeg"))
     parts.append(types.Part.from_text(text=build_prompt_after_images(classes_found)))
 
+    system_prompt = get_system_prompt(config, use_domain_context=use_domain_context_from_args(args))
     client = genai.Client(api_key=resolve_api_key("gemini"))
     response = client.models.generate_content(
         model=args.llm_model,
         contents=parts,
         config=types.GenerateContentConfig(
-            system_instruction=get_system_prompt(config),
+            system_instruction=system_prompt,
             temperature=0,
             thinking_config=(
                 types.ThinkingConfig(thinking_level=args.thinking_level)
@@ -635,19 +646,21 @@ def call_ollama_namer(args, config, examples, classes_found):
         api_key = "ollama"  # ollamaのAPIキー（ダミー） 
     )
 
+    system_prompt = get_system_prompt(config, use_domain_context=use_domain_context_from_args(args))
+    messages = []
+    if system_prompt is not None:
+        # role:systemはシステムの指示，ルールや役割を指定する
+        messages.append({"role": "system", "content": system_prompt})
+    # role:userはユーザーの指示，実際にやってほしいことを指定する
+    messages.append({"role": "user", "content": content})
+
     # ここで，chat.completions.createを使って，プロンプトを送信する
     response = client.chat.completions.create(
         # コマンドラインで指定されたLLMモデル
         model = args.llm_model,
 
         # プロンプトの内容
-        messages = [
-            # role:systemはシステムの指示，ルールや役割を指定する
-            {"role": "system", "content": get_system_prompt(config)},
-
-            # role:userはユーザーの指示，実際にやってほしいことを指定する
-            {"role": "user", "content": content}
-        ],
+        messages = messages,
 
         # ランダム性の制御，0にすると常に確率が最大のものを選ぶ
         temperature = 0,
@@ -734,8 +747,9 @@ def call_namer_with_retry(args, config, examples, classes_found):
 def make_concept_run_name(config, args):
     # replaceで"."や"-"や":"を"_"に置き換えることで、ファイル名として使えるようにする
     model_name = f"{args.llm_provider}_{args.llm_model}".replace(".", "_").replace("-", "_").replace(":", "_")
+    nodomain_tag = "_nodomain" if not use_domain_context_from_args(args) else ""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return f"concepts_{config['dataset']}_{model_name}_{timestamp}"
+    return f"concepts_{config['dataset']}_{model_name}{nodomain_tag}_{timestamp}"
 
 
 def prepare_output_dir(config, args):

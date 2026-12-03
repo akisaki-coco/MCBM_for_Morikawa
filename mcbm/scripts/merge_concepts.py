@@ -22,6 +22,11 @@ def parse_args():
     parser.add_argument("--output-dir", help="Directory for merged concept outputs.")
     parser.add_argument("--embedding-provider", choices=["openai", "gemini", "ollama"], default="ollama")
     parser.add_argument("--embedding-model", default=DEFAULT_OPENAI_EMBEDDING_MODEL)
+    parser.add_argument(
+        "--no-domain-context",
+        action="store_true",
+        help="Disable apply_context() domain prefix when computing concept embeddings.",
+    )
     return parser.parse_args()
 
 
@@ -120,6 +125,14 @@ def apply_context(concept, domain):
     return f"This is a visual concept in the context of {domain}: '{concept}'"
 
 
+def prepare_texts_for_embedding(intermediate, dataset, use_domain_context=True):
+    """Build text inputs for embedding, optionally wrapping concept names in domain context."""
+    if use_domain_context:
+        domain = get_dataset_domain(dataset)
+        return [apply_context(row["concept_name"], domain) for row in intermediate]
+    return [row["concept_name"] for row in intermediate]
+
+
 def get_openai_embeddings(concepts, model):
     client = OpenAI(api_key=resolve_api_key("openai"))
     embeddings = []
@@ -201,7 +214,7 @@ def get_config_float(config, key):
     return float(config[key])
 
 
-def merge_concepts(config, concept_dir, output_dir, embedding_provider, embedding_model):
+def merge_concepts(config, concept_dir, output_dir, embedding_provider, embedding_model, use_domain_context=True):
     dataset = config["dataset"]
     concept_dir = Path(concept_dir)
     concepts_path = concept_dir / "concept_names.csv"
@@ -211,21 +224,22 @@ def merge_concepts(config, concept_dir, output_dir, embedding_provider, embeddin
 
     concepts = read_concepts(concepts_path)
     intermediate = merge_identical_names(concepts)
-    domain = get_dataset_domain(dataset)
-    concepts_with_context = [
-        apply_context(row["concept_name"], domain)
-        for row in intermediate
-    ]
+    concepts_to_embed = prepare_texts_for_embedding(
+        intermediate,
+        dataset,
+        use_domain_context=use_domain_context,
+    )
 
     print(f"Loaded {len(concepts)} concept names.")
     print(f"After exact-name merging: {len(intermediate)} concept names.")
     print(f"Embedding provider: {embedding_provider}")
     print(f"Embedding model: {embedding_model}")
+    print(f"Use domain context: {use_domain_context}")
 
     if len(intermediate) == 1:
         raise ValueError("Only one concept name remains after exact-name merging.")
 
-    embeddings = get_embeddings(concepts_with_context, embedding_provider, embedding_model)
+    embeddings = get_embeddings(concepts_to_embed, embedding_provider, embedding_model)
     threshold = get_config_float(config, "merge_similarity_threshold")
     print(f"Similarity threshold: {threshold}")
     clustering = AgglomerativeClustering(
@@ -239,6 +253,7 @@ def merge_concepts(config, concept_dir, output_dir, embedding_provider, embeddin
     merged = build_merged_output(intermediate, embeddings, labels)
     run_info["embedding_provider"] = embedding_provider
     run_info["embedding_model"] = embedding_model
+    run_info["merge_use_domain_context"] = bool(use_domain_context)
     save_merged_output(output_dir, concept_dir, run_info, merged)
 
 
@@ -251,6 +266,7 @@ def main():
         args.output_dir,
         args.embedding_provider,
         args.embedding_model,
+        use_domain_context=not args.no_domain_context,
     )
 
 
