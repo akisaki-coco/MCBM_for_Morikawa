@@ -893,15 +893,17 @@ def mean_or_blank(items, key):
 def format_caption(category, item):
     short_name = short_image_name(item["image_name"])
     if category == "reference":
-        return f"#{item['rank']} act={item['sae_activation']:.2f}\n{item['class_name']} | {short_name}"
+        return f"#{item['rank']} act={item['sae_activation']:.2f}"
+    # \n{item['class_name']} | {short_name}
     if category in ("TP", "FN"):
         return (
             f"#{item['rank_in_category']} act={item['sae_activation']:.2f} "
-            f"cos={item['cos_sim']:.2f}\n{item['class_name']} | {short_name}"
+            f"cos={item['cos_sim']:.2f}"
+            # \n{item['class_name']} | {short_name}
         )
     return (
         f"#{item['rank_in_category']} cos={item['cos_sim']:.2f} act=0\n"
-        f"{item['class_name']} | {short_name}"
+        # f"{item['class_name']} | {short_name}"
     )
 
 
